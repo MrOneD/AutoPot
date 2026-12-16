@@ -20,8 +20,11 @@ namespace AutoPot
         public bool Enabled = true;
 
         /// <summary>
-        ///     Which flask slot this vital triggers (0 = None/display-only, 1 = Flask 1, 2 = Flask 2).
-        ///     The actual key comes from <see cref="AutoPotSettings.Flask1Key"/> / <see cref="AutoPotSettings.Flask2Key"/>.
+        ///     Which action this vital triggers:
+        ///     0 = None/display-only, 1 = Flask 1, 2 = Flask 2,
+        ///     3 = Recovery skill (ES Skill for EnergyShield, Ward Skill for Ward).
+        ///     Keys come from <see cref="AutoPotSettings.Flask1Key"/>, <see cref="AutoPotSettings.Flask2Key"/>,
+        ///     <see cref="AutoPotSettings.EsSkillKey"/> and <see cref="AutoPotSettings.WardSkillKey"/>.
         /// </summary>
         public int FlaskSlot = 0;
 
@@ -77,6 +80,24 @@ namespace AutoPot
 
         /// <summary>Key bound to flask slot 2. Unset = disabled.</summary>
         public VK Flask2Key = VK.KEY_2;
+
+        /// <summary>Key bound to an Energy Shield recovery skill (e.g. Convalescence). Unset = disabled.</summary>
+        public VK EsSkillKey = VK.NONAME;
+
+        /// <summary>
+        ///     Exact skill name in <c>Actor.ActiveSkills</c> used to verify cooldown/usability before pressing
+        ///     <see cref="EsSkillKey"/>. Empty = skip availability check.
+        /// </summary>
+        public string EsSkillName = "";
+
+        /// <summary>Key bound to a Runic Ward recovery skill (e.g. Animus Exchange). Unset = disabled.</summary>
+        public VK WardSkillKey = VK.NONAME;
+
+        /// <summary>
+        ///     Exact skill name in <c>Actor.ActiveSkills</c> used to verify cooldown/usability before pressing
+        ///     <see cref="WardSkillKey"/>. Empty = skip availability check.
+        /// </summary>
+        public string WardSkillName = "";
 
         /// <summary>Range in grid units (same unit as Entity.DistanceFrom), shared by every Monster proximity condition.</summary>
         public int MonsterTriggerRange = 40;

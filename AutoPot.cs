@@ -27,15 +27,17 @@ namespace AutoPot
         private readonly Dictionary<VitalKind, bool> _discArmed = new();
 
         private const int AutoDisconnectRearmBuffer = 15;
+        private const int SkillSlot = 3;
 
         // Key-capture state (only one capture active at a time).
         private CaptureTarget _capturing = CaptureTarget.None;
 
-        private enum CaptureTarget { None, Disconnect, Flask1, Flask2 }
+        private enum CaptureTarget { None, Disconnect, Flask1, Flask2, EsSkill, WardSkill }
 
-        // Cached flask state (refreshed each frame).
+        // Cached per-frame player components.
         private bool[]? _flaskActive;
         private Inventory? _flaskInventory;
+        private Actor? _actor;
 
         // Which monster-trigger rules currently have their name in "edit" mode (UI-only, not persisted).
         private readonly HashSet<MonsterTriggerRule> _renamingMonsterRule = new();
@@ -54,7 +56,11 @@ namespace AutoPot
             _s = JsonHelper.CreateOrLoadJsonFile<AutoPotSettings>(SettingsFile);
         }
 
-        public override void OnDisable() { }
+        public override void OnDisable()
+        {
+            _capturing = CaptureTarget.None;
+            _renamingMonsterRule.Clear();
+        }
 
         public override void SaveSettings() => JsonHelper.SaveToFile(_s, SettingsFile);
 
@@ -94,18 +100,24 @@ namespace AutoPot
             // foreground (lets you tweak Range while looking at the settings panel).
             DrawMonsterRangeCircles(player);
 
-            // Flask pressing requires the GAME itself to be foreground (keys are sent to game).
+            // Flask / skill pressing requires the GAME itself to be foreground (keys are sent to game).
             if (!Core.Process.Foreground) return;
             if (Core.States.InGameStateObject!.GameUi.IsAnyLargePanelOpen) return;
 
-            // Cache flask state once per frame.
+            // Cache per-frame player components.
             _flaskActive = null;
-            _flaskInventory = null;
             if (player.TryGetComponent<Buffs>(out var buffs) && buffs != null)
             {
                 _flaskActive = buffs.FlaskActive;
             }
 
+            _actor = null;
+            if (player.TryGetComponent<Actor>(out var actor) && actor != null)
+            {
+                _actor = actor;
+            }
+
+            _flaskInventory = null;
             var serverData = area.ServerDataObject;
             if (serverData != null)
             {
@@ -220,32 +232,52 @@ namespace AutoPot
                 }
             }
 
-            // ── Flask press ──
+            // ── Flask / Skill press ──
             int slot = rule.FlaskSlot;
-            if (slot != 1 && slot != 2) return; // 0 = None / display-only
+            bool isFlask = slot == 1 || slot == 2;
+            bool isSkill = slot == SkillSlot && (kind == VitalKind.EnergyShield || kind == VitalKind.Ward);
+            if (!isFlask && !isSkill) return; // 0 = None / display-only
 
-            VK key = slot == 1 ? _s.Flask1Key : _s.Flask2Key;
+            VK key = slot switch
+            {
+                1 => _s.Flask1Key,
+                2 => _s.Flask2Key,
+                SkillSlot when kind == VitalKind.EnergyShield => _s.EsSkillKey,
+                SkillSlot when kind == VitalKind.Ward         => _s.WardSkillKey,
+                _ => VK.NONAME
+            };
             if (IsKeyUnset(key)) return;
 
             if (pct > rule.TriggerPercent) return;
 
-            // Skip if flask effect is already active.
-            if (_flaskActive != null && slot - 1 < _flaskActive.Length && _flaskActive[slot - 1])
+            if (isFlask)
             {
-                return;
-            }
-
-            // Skip if flask has no charges.
-            if (_flaskInventory != null)
-            {
-                var flaskItem = _flaskInventory[0, slot - 1];
-                if (flaskItem != null && flaskItem.Address != IntPtr.Zero &&
-                    flaskItem.TryGetComponent<Charges>(out var charges) && charges != null)
+                // Skip if flask effect is already active.
+                if (_flaskActive != null && slot - 1 < _flaskActive.Length && _flaskActive[slot - 1])
                 {
-                    if (charges.Current < charges.PerUseCharge)
+                    return;
+                }
+
+                // Skip if flask has no charges.
+                if (_flaskInventory != null)
+                {
+                    var flaskItem = _flaskInventory[0, slot - 1];
+                    if (flaskItem != null && flaskItem.Address != IntPtr.Zero &&
+                        flaskItem.TryGetComponent<Charges>(out var charges) && charges != null)
                     {
-                        return;
+                        if (charges.Current < charges.PerUseCharge)
+                        {
+                            return;
+                        }
                     }
+                }
+            }
+            else if (isSkill)
+            {
+                string skillName = kind == VitalKind.EnergyShield ? _s.EsSkillName : _s.WardSkillName;
+                if (!CanUseRecoverySkill(skillName))
+                {
+                    return;
                 }
             }
 
@@ -257,6 +289,27 @@ namespace AutoPot
             {
                 _lastUsed[kind] = now;
             }
+        }
+
+        private bool CanUseRecoverySkill(string skillName)
+        {
+            // No skill selected -> allow pressing the key without Actor cooldown check.
+            if (string.IsNullOrWhiteSpace(skillName))
+            {
+                return true;
+            }
+
+            if (_actor == null) return false;
+            if (!_actor.ActiveSkills.TryGetValue(skillName, out var skillInfo)) return false;
+            if (!_actor.IsSkillUsable.Contains(skillName)) return false;
+
+            if (_actor.ActiveSkillCooldowns.TryGetValue(skillInfo.UnknownIdAndEquipmentInfo, out var cd) &&
+                cd.CannotBeUsed)
+            {
+                return false;
+            }
+
+            return true;
         }
 
         // ── "Surrounded" monster-proximity trigger (Murdoc's idea) ──────
@@ -332,11 +385,15 @@ namespace AutoPot
             ImGui.Spacing();
 
             Life? lifeComp = null;
+            Actor? actorComp = null;
             var player = Core.States.GameCurrentState == GameStateTypes.InGameState
                 ? Core.States.InGameStateObject?.CurrentAreaInstance?.Player
                 : null;
             if (player != null && player.IsValid)
+            {
                 player.TryGetComponent<Life>(out lifeComp);
+                player.TryGetComponent<Actor>(out actorComp);
+            }
 
             const float barWidth = 260f;
             DrawVitalBar(lifeComp?.Health,       new Vector4(0.90f, 0.20f, 0.20f, 1f), barWidth);
@@ -367,6 +424,27 @@ namespace AutoPot
             ImGui.Text("Flask 2 key");
             ImGui.SameLine(120);
             changed |= DrawKeyButton("flask2key", CaptureTarget.Flask2, () => _s.Flask2Key, v => _s.Flask2Key = v);
+
+            // ── Recovery skill keys (ES / Ward) ──
+            changed |= DrawSkillKeyRow(
+                "ES skill key",
+                "Key for an Energy Shield recovery skill (e.g. Convalescence).",
+                "esskillkey",
+                CaptureTarget.EsSkill,
+                () => _s.EsSkillKey,
+                v => _s.EsSkillKey = v,
+                ref _s.EsSkillName,
+                actorComp);
+
+            changed |= DrawSkillKeyRow(
+                "Ward skill key",
+                "Key for a Runic Ward recovery skill (e.g. Animus Exchange).",
+                "wardskillkey",
+                CaptureTarget.WardSkill,
+                () => _s.WardSkillKey,
+                v => _s.WardSkillKey = v,
+                ref _s.WardSkillName,
+                actorComp);
 
             ImGui.Spacing();
             ImGui.Separator();
@@ -607,9 +685,14 @@ namespace AutoPot
                 changed |= ImGui.SliderInt("##trig", ref rule.TriggerPercent, 1, 99, trigFmt);
 
                 ImGui.SameLine();
-                ImGui.SetNextItemWidth(110);
-                string[] flaskOptions = { "None", "Flask 1", "Flask 2" };
-                int flaskIdx = rule.FlaskSlot; // 0,1,2 map directly to option index
+                ImGui.SetNextItemWidth(120);
+                string[] flaskOptions = kind switch
+                {
+                    VitalKind.EnergyShield => new[] { "None", "Flask 1", "Flask 2", "ES Skill" },
+                    VitalKind.Ward         => new[] { "None", "Flask 1", "Flask 2", "Ward Skill" },
+                    _                      => new[] { "None", "Flask 1", "Flask 2" }
+                };
+                int flaskIdx = Math.Clamp(rule.FlaskSlot, 0, flaskOptions.Length - 1);
                 if (ImGui.Combo("##flask", ref flaskIdx, flaskOptions, flaskOptions.Length))
                 {
                     rule.FlaskSlot = flaskIdx;
@@ -617,7 +700,7 @@ namespace AutoPot
                 }
 
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Which flask this vital triggers.\nKeys are configured once at the top (Flask 1 key / Flask 2 key).");
+                    ImGui.SetTooltip("Which flask or skill this vital triggers.\nKeys are configured once at the top (Flask 1/2, ES/Ward skill).");
 
                 // ── Repeat delay row ──
                 ImGui.Text("Delay");
@@ -661,6 +744,118 @@ namespace AutoPot
             ImGui.Spacing();
 
             ImGui.PopID();
+            return changed;
+        }
+
+        /// <summary>
+        ///     Draws a skill keybind row with live Actor.ActiveSkills selector and cooldown/readiness indicator.
+        /// </summary>
+        private bool DrawSkillKeyRow(
+            string label,
+            string tooltip,
+            string id,
+            CaptureTarget target,
+            Func<VK> keyGetter,
+            Action<VK> keySetter,
+            ref string skillName,
+            Actor? actor)
+        {
+            bool changed = false;
+            skillName ??= "";
+
+            ImGui.Text(label);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(tooltip);
+
+            ImGui.SameLine(120);
+            changed |= DrawKeyButton(id, target, keyGetter, keySetter);
+
+            // ── Skill availability selector (populated live from Actor.ActiveSkills) ──
+            ImGui.SameLine(245);
+            ImGui.SetNextItemWidth(175);
+            string skillPreview = string.IsNullOrWhiteSpace(skillName) ? "Skill check: Off" : skillName;
+            if (ImGui.BeginCombo($"##{id}skill", skillPreview))
+            {
+                if (ImGui.Selectable("(Off — no check)", string.IsNullOrWhiteSpace(skillName)))
+                {
+                    if (!string.IsNullOrEmpty(skillName))
+                    {
+                        skillName = "";
+                        changed = true;
+                    }
+                }
+
+                if (actor != null && actor.ActiveSkills.Count > 0)
+                {
+                    var names = new List<string>(actor.ActiveSkills.Count);
+                    foreach (var k in actor.ActiveSkills.Keys)
+                    {
+                        if (!string.IsNullOrWhiteSpace(k)) names.Add(k);
+                    }
+                    names.Sort(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (var name in names)
+                    {
+                        bool selected = string.Equals(skillName, name, StringComparison.Ordinal);
+                        if (ImGui.Selectable(name, selected))
+                        {
+                            skillName = name;
+                            changed = true;
+                        }
+                        if (selected) ImGui.SetItemDefaultFocus();
+                    }
+                }
+                else
+                {
+                    ImGui.TextDisabled("Enter game to list active skills");
+                }
+
+                ImGui.EndCombo();
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip(
+                    "Optional: link this key to a skill from Actor.ActiveSkills.\n" +
+                    "When set, AutoPot checks cooldown / remaining uses before pressing.\n" +
+                    "Leave Off to press without checking.");
+            }
+
+            // ── Live skill status badge ──
+            if (!string.IsNullOrWhiteSpace(skillName))
+            {
+                ImGui.SameLine();
+                if (actor == null)
+                {
+                    ImGui.TextDisabled("in-game only");
+                }
+                else if (!actor.ActiveSkills.TryGetValue(skillName, out var skillInfo))
+                {
+                    ImGui.TextColored(new Vector4(1f, 0.75f, 0.20f, 1f), "not found");
+                }
+                else
+                {
+                    bool usable = actor.IsSkillUsable.Contains(skillName);
+                    string statusText;
+                    if (actor.ActiveSkillCooldowns.TryGetValue(skillInfo.UnknownIdAndEquipmentInfo, out var cd) &&
+                        cd.MaxUses > 0)
+                    {
+                        if (cd.CannotBeUsed) usable = false;
+                        int rem = Math.Max(0, cd.MaxUses - cd.TotalActiveCooldowns);
+                        statusText = usable ? $"Ready ({rem}/{cd.MaxUses})" : $"Cooldown ({rem}/{cd.MaxUses})";
+                    }
+                    else
+                    {
+                        statusText = usable ? "Ready" : "Cooldown";
+                    }
+
+                    var statusColor = usable
+                        ? new Vector4(0.35f, 0.90f, 0.45f, 1f)
+                        : new Vector4(1f, 0.55f, 0.20f, 1f);
+                    ImGui.TextColored(statusColor, statusText);
+                }
+            }
+
             return changed;
         }
 

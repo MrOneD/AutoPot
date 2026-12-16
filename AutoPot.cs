@@ -60,6 +60,7 @@ namespace AutoPot
         {
             _capturing = CaptureTarget.None;
             _renamingMonsterRule.Clear();
+            _discArmed.Clear();
         }
 
         public override void SaveSettings() => JsonHelper.SaveToFile(_s, SettingsFile);
@@ -70,9 +71,7 @@ namespace AutoPot
         {
             if (_s == null) return;
             if (Core.States.GameCurrentState != GameStateTypes.InGameState) return;
-
-            // Need game OR overlay in foreground for overlay/disconnect to work.
-            if (!FocusHelper.IsGameOrOverlayForeground()) return;
+            if (Core.States.AreaLoading.IsLoading) return;
 
             var area = Core.States.InGameStateObject?.CurrentAreaInstance;
             if (area == null) return;
@@ -81,6 +80,22 @@ namespace AutoPot
             if (player == null || !player.IsValid) return;
             if (!player.TryGetComponent<Life>(out var life) || life == null) return;
             if (!life.IsAlive) return;
+
+            // Auto-disconnect does not send keystrokes, so run it regardless of window focus or open UI panels
+            // (skip firing in towns/hideouts so gear swaps at 0 ES don't disconnect, while still updating re-arm).
+            var areaDetails = Core.States.InGameStateObject?.CurrentWorldInstance?.AreaDetails;
+            bool canAutoDisconnect = areaDetails != null && !areaDetails.IsTown && !areaDetails.IsHideout;
+
+            if (ProcessAutoDisconnect(VitalKind.Life,         _s.Life,         life.Health,       canAutoDisconnect) ||
+                ProcessAutoDisconnect(VitalKind.Mana,         _s.Mana,         life.Mana,         canAutoDisconnect) ||
+                ProcessAutoDisconnect(VitalKind.EnergyShield, _s.EnergyShield, life.EnergyShield, canAutoDisconnect) ||
+                ProcessAutoDisconnect(VitalKind.Ward,         _s.Ward,         life.Ward,         canAutoDisconnect))
+            {
+                return;
+            }
+
+            // Need game OR overlay in foreground for overlay/manual disconnect hotkey to work.
+            if (!FocusHelper.IsGameOrOverlayForeground()) return;
 
             // Global disconnect hotkey.
             if (!IsKeyUnset(_s.DisconnectKey) &&
@@ -205,32 +220,46 @@ namespace AutoPot
                     dl.AddLine(pts[i], pts[(i + 1) % N], color, thickness);
         }
 
+        private bool ProcessAutoDisconnect(VitalKind kind, VitalRule rule, VitalInfo vital, bool canDisconnect)
+        {
+            if (!rule.Enabled || !rule.AutoDisconnect || vital.Total <= 0) return false;
+
+            // Compute exact percentage as float (CurrentInPercent() truncates to int, which turned
+            // low ES like 50/5694 into 0 and previously failed the `pct > 0` check).
+            int maxPool = vital.Unreserved > 0 ? vital.Unreserved : vital.Total;
+            float pct = maxPool > 0 ? vital.Current * 100f / maxPool : 0f;
+
+            bool armed = !_discArmed.TryGetValue(kind, out var a) || a; // default: armed
+
+            // For Life, require Current > 0 (don't disconnect after death);
+            // for ES / Ward / Mana, dropping straight to 0 while still alive MUST still trigger.
+            bool inDanger = kind == VitalKind.Life
+                ? vital.Current > 0 && pct <= rule.AutoDisconnectPercent
+                : pct <= rule.AutoDisconnectPercent;
+
+            if (inDanger)
+            {
+                if (armed && canDisconnect)
+                {
+                    MiscHelper.KillTCPConnectionForProcess(Core.Process.Pid);
+                    _discArmed[kind] = false; // disarm: won't fire again until it recovers
+                    return true;
+                }
+                // Fix reconnect loop: ensures no infinite loop occurs if Vital has not recovered in time.
+            }
+            else if (pct >= Math.Min(100, rule.AutoDisconnectPercent + AutoDisconnectRearmBuffer))
+            {
+                _discArmed[kind] = true; // recovered enough — re-arm for next time
+            }
+
+            return false;
+        }
+
         private void ProcessVital(VitalKind kind, VitalRule rule, VitalInfo vital)
         {
             if (!rule.Enabled || vital.Total <= 0) return;
 
             float pct = vital.CurrentInPercent();
-
-            // ── Auto-disconnect ──
-            if (rule.AutoDisconnect)
-            {
-                bool armed = !_discArmed.TryGetValue(kind, out var a) || a; // default: armed
-
-                if (pct > 0 && pct <= rule.AutoDisconnectPercent)
-                {
-                    if (armed)
-                    {
-                        MiscHelper.KillTCPConnectionForProcess(Core.Process.Pid);
-                        _discArmed[kind] = false; // disarm: won't fire again until it recovers
-                        return;
-                    }
-                    // Fix reconnect loop: ensures no infinite loop occurs if Vital has not recovered in time.
-                }
-                else if (pct >= rule.AutoDisconnectPercent + AutoDisconnectRearmBuffer)
-                {
-                    _discArmed[kind] = true; // recovered enough — re-arm for next time
-                }
-            }
 
             // ── Flask / Skill press ──
             int slot = rule.FlaskSlot;

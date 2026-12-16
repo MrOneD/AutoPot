@@ -47,7 +47,7 @@ namespace AutoPot
         public override string Name        => "AutoPot";
         public override string Author      => "kanguru86";
         public override string Description => "Automatically uses flasks when life / ES / mana / ward drops below a threshold.";
-        public override string Version     => "1.2.0";
+        public override string Version     => "1.3.0";
 
         // ── Lifecycle ──────────────────────────────────────────────────
 
@@ -81,6 +81,13 @@ namespace AutoPot
             if (!player.TryGetComponent<Life>(out var life) || life == null) return;
             if (!life.IsAlive) return;
 
+            // One-time conversion of pre-1.3.0 thresholds (% of unreserved -> % of total).
+            bool migrated = MigrateToTotalBase(_s.Life, life.Health);
+            migrated |= MigrateToTotalBase(_s.Mana, life.Mana);
+            migrated |= MigrateToTotalBase(_s.EnergyShield, life.EnergyShield);
+            migrated |= MigrateToTotalBase(_s.Ward, life.Ward);
+            if (migrated) SaveSettings();
+
             // Auto-disconnect does not send keystrokes, so run it regardless of window focus or open UI panels
             // (skip firing in towns/hideouts so gear swaps at 0 ES don't disconnect, while still updating re-arm).
             var areaDetails = Core.States.InGameStateObject?.CurrentWorldInstance?.AreaDetails;
@@ -108,7 +115,7 @@ namespace AutoPot
             // Overlay
             if (_s.ShowOverlay)
             {
-                DrawOverlay(life);
+                DrawOverlay(life, _s);
             }
 
             // Range-test circles — visual only, so these show even without strict game
@@ -150,7 +157,7 @@ namespace AutoPot
             }
         }
 
-        private static void DrawOverlay(Life life)
+        private static void DrawOverlay(Life life, AutoPotSettings s)
         {
             ImGui.SetNextWindowPos(new Vector2(10, 10), ImGuiCond.FirstUseEver);
             ImGui.SetNextWindowBgAlpha(0.6f);
@@ -159,22 +166,53 @@ namespace AutoPot
 
             if (ImGui.Begin("AutoPot_Overlay", flags))
             {
-                DrawOverlayLine("HP",   life.Health,       new Vector4(1f, 0.3f, 0.3f, 1f));
-                DrawOverlayLine("MP",   life.Mana,         new Vector4(0.3f, 0.5f, 1f, 1f));
-                DrawOverlayLine("ES",   life.EnergyShield, new Vector4(0.3f, 0.85f, 0.85f, 1f));
-                DrawOverlayLine("Ward", life.Ward,         new Vector4(0.7f, 0.7f, 0.7f, 1f));
+                DrawOverlayLine("HP",   life.Health,       s.Life,         new Vector4(1f, 0.3f, 0.3f, 1f));
+                DrawOverlayLine("MP",   life.Mana,         s.Mana,         new Vector4(0.3f, 0.5f, 1f, 1f));
+                DrawOverlayLine("ES",   life.EnergyShield, s.EnergyShield, new Vector4(0.3f, 0.85f, 0.85f, 1f));
+                DrawOverlayLine("Ward", life.Ward,         s.Ward,         new Vector4(0.7f, 0.7f, 0.7f, 1f));
             }
 
             ImGui.End();
         }
 
-        private static void DrawOverlayLine(string tag, VitalInfo vital, Vector4 color)
+        private static void DrawOverlayLine(string tag, VitalInfo vital, VitalRule rule, Vector4 color)
         {
             if (vital.Total <= 0) return;
-            float pct = vital.CurrentInPercent();
-            ImGui.PushStyleColor(ImGuiCol.PlotHistogram, color);
-            ImGui.ProgressBar(pct / 100f, new Vector2(140, 14), $"{tag} {pct:0}%");
-            ImGui.PopStyleColor();
+            DrawPoolBar(vital, color, new Vector2(140, 14), $"{tag} {PctOfTotal(vital):0}%", TriggerMarker(rule, vital));
+        }
+
+        // ── Reserve-aware percentages ───────────────────────────────────
+        // Thresholds are a percent of the TOTAL pool. The reserved part (top of the pool) can
+        // never be reached, so every threshold is capped just below the unreserved part.
+
+        /// <summary>Current value as a percent of the total pool (exact float, no int truncation).</summary>
+        private static float PctOfTotal(VitalInfo v) => v.Total > 0 ? v.Current * 100f / v.Total : 0f;
+
+        /// <summary>Unreserved part of the pool, in percent of the total (100 when nothing is reserved).</summary>
+        private static float UnreservedPct(VitalInfo v) =>
+            v.Total > 0 ? Math.Clamp(v.Unreserved * 100f / v.Total, 0f, 100f) : 100f;
+
+        /// <summary>Highest usable threshold: 1% below the top of the unreserved part.</summary>
+        private static int MaxThreshold(VitalInfo v) => Math.Clamp((int)Math.Floor(UnreservedPct(v)) - 1, 1, 99);
+
+        /// <summary>Effective trigger percent to mark on a bar, or null if this vital presses nothing.</summary>
+        private static int? TriggerMarker(VitalRule rule, VitalInfo v) =>
+            rule.Enabled && rule.FlaskSlot != 0 ? Math.Min(rule.TriggerPercent, MaxThreshold(v)) : null;
+
+        /// <summary>
+        ///     Converts pre-1.3.0 thresholds (percent of the unreserved pool) to percent of the total
+        ///     pool, keeping the same absolute value. Runs once per vital. Returns true if converted.
+        /// </summary>
+        private static bool MigrateToTotalBase(VitalRule rule, VitalInfo v)
+        {
+            if (rule.TotalBased || v.Total <= 0) return false;
+
+            float factor = UnreservedPct(v) / 100f;
+            int maxT = MaxThreshold(v);
+            rule.TriggerPercent        = Math.Clamp((int)Math.Round(rule.TriggerPercent * factor), 1, maxT);
+            rule.AutoDisconnectPercent = Math.Clamp((int)Math.Round(rule.AutoDisconnectPercent * factor), 1, maxT);
+            rule.TotalBased = true;
+            return true;
         }
 
         // ── Range-test circle (visual aid for Monster proximity's Range field) ──
@@ -224,18 +262,20 @@ namespace AutoPot
         {
             if (!rule.Enabled || !rule.AutoDisconnect || vital.Total <= 0) return false;
 
-            // Compute exact percentage as float (CurrentInPercent() truncates to int, which turned
-            // low ES like 50/5694 into 0 and previously failed the `pct > 0` check).
-            int maxPool = vital.Unreserved > 0 ? vital.Unreserved : vital.Total;
-            float pct = maxPool > 0 ? vital.Current * 100f / maxPool : 0f;
+            // Exact percent of the TOTAL pool as float (CurrentInPercent() truncates to int, which turned
+            // low ES like 50/5694 into 0). Threshold capped below the reserved part so a value set
+            // too high can't fire on a full (unreserved) pool.
+            float pct = PctOfTotal(vital);
+            int maxT = MaxThreshold(vital);
+            int discPct = Math.Min(rule.AutoDisconnectPercent, maxT);
 
             bool armed = !_discArmed.TryGetValue(kind, out var a) || a; // default: armed
 
             // For Life, require Current > 0 (don't disconnect after death);
             // for ES / Ward / Mana, dropping straight to 0 while still alive MUST still trigger.
             bool inDanger = kind == VitalKind.Life
-                ? vital.Current > 0 && pct <= rule.AutoDisconnectPercent
-                : pct <= rule.AutoDisconnectPercent;
+                ? vital.Current > 0 && pct <= discPct
+                : pct <= discPct;
 
             if (inDanger)
             {
@@ -247,7 +287,7 @@ namespace AutoPot
                 }
                 // Fix reconnect loop: ensures no infinite loop occurs if Vital has not recovered in time.
             }
-            else if (pct >= Math.Min(100, rule.AutoDisconnectPercent + AutoDisconnectRearmBuffer))
+            else if (pct >= Math.Min(discPct + AutoDisconnectRearmBuffer, maxT))
             {
                 _discArmed[kind] = true; // recovered enough — re-arm for next time
             }
@@ -259,7 +299,10 @@ namespace AutoPot
         {
             if (!rule.Enabled || vital.Total <= 0) return;
 
-            float pct = vital.CurrentInPercent();
+            // Percent of the TOTAL pool; trigger capped below the reserved part so a value set
+            // too high can't fire on a full (unreserved) pool.
+            float pct = PctOfTotal(vital);
+            int trigPct = Math.Min(rule.TriggerPercent, MaxThreshold(vital));
 
             // ── Flask / Skill press ──
             int slot = rule.FlaskSlot;
@@ -277,7 +320,7 @@ namespace AutoPot
             };
             if (IsKeyUnset(key)) return;
 
-            if (pct > rule.TriggerPercent) return;
+            if (pct > trigPct) return;
 
             if (isFlask)
             {
@@ -425,10 +468,10 @@ namespace AutoPot
             }
 
             const float barWidth = 260f;
-            DrawVitalBar(lifeComp?.Health,       new Vector4(0.90f, 0.20f, 0.20f, 1f), barWidth);
-            DrawVitalBar(lifeComp?.Mana,         new Vector4(0.20f, 0.50f, 0.90f, 1f), barWidth);
-            DrawVitalBar(lifeComp?.EnergyShield, new Vector4(0.30f, 0.85f, 0.85f, 1f), barWidth);
-            DrawVitalBar(lifeComp?.Ward,         new Vector4(0.70f, 0.70f, 0.70f, 1f), barWidth);
+            DrawVitalBar(lifeComp?.Health,       _s.Life,         new Vector4(0.90f, 0.20f, 0.20f, 1f), barWidth);
+            DrawVitalBar(lifeComp?.Mana,         _s.Mana,         new Vector4(0.20f, 0.50f, 0.90f, 1f), barWidth);
+            DrawVitalBar(lifeComp?.EnergyShield, _s.EnergyShield, new Vector4(0.30f, 0.85f, 0.85f, 1f), barWidth);
+            DrawVitalBar(lifeComp?.Ward,         _s.Ward,         new Vector4(0.70f, 0.70f, 0.70f, 1f), barWidth);
 
             ImGui.Spacing();
 
@@ -645,20 +688,100 @@ namespace AutoPot
 
         // ── Progress bar ───────────────────────────────────────────────
 
-        private static void DrawVitalBar(VitalInfo? vital, Vector4 color, float width = 260f)
+        private static void DrawVitalBar(VitalInfo? vital, VitalRule rule, Vector4 color, float width = 260f)
         {
-            float fraction = 0f;
-            string overlay = "N/A";
-
             if (vital is { } v && v.Total > 0)
             {
-                fraction = v.CurrentInPercent() / 100f;
-                overlay  = $"{fraction * 100f:0}%";
+                DrawPoolBar(v, color, new Vector2(width, 18), $"{PctOfTotal(v):0}%", TriggerMarker(rule, v));
+                return;
             }
 
+            ImGui.ProgressBar(0f, new Vector2(width, 18), "N/A");
+        }
+
+        /// <summary>
+        ///     Progress bar over the TOTAL pool: current value filled, reserved part shown as a
+        ///     locked (striped) area at the right end, optional marker at the trigger threshold.
+        /// </summary>
+        private static void DrawPoolBar(VitalInfo v, Vector4 color, Vector2 size, string text, int? markerPct)
+        {
             ImGui.PushStyleColor(ImGuiCol.PlotHistogram, color);
-            ImGui.ProgressBar(fraction, new Vector2(width, 18), overlay);
+            ImGui.ProgressBar(PctOfTotal(v) / 100f, size, text);
             ImGui.PopStyleColor();
+
+            var min = ImGui.GetItemRectMin();
+            var max = ImGui.GetItemRectMax();
+            float w = max.X - min.X;
+            var dl = ImGui.GetWindowDrawList();
+
+            float unres = UnreservedPct(v) / 100f;
+            if (unres < 1f)
+            {
+                DrawLockedArea(dl, new Vector2(min.X + w * unres, min.Y), max);
+            }
+
+            if (markerPct is int m)
+            {
+                float x = min.X + w * m / 100f;
+                dl.AddLine(new Vector2(x, min.Y), new Vector2(x, max.Y),
+                    ImGui.GetColorU32(new Vector4(1f, 0.85f, 0.2f, 1f)), 2f);
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip(
+                    $"Current {v.Current} / Total {v.Total}\n" +
+                    $"Reserved {v.ReservedTotal} ({100f - unres * 100f:0.#}%), unreserved {v.Unreserved}" +
+                    (markerPct is int t ? $"\nTrigger at {t}% ({(int)Math.Round(t / 100f * v.Total)})" : ""));
+            }
+        }
+
+        /// <summary>Shades a rectangle with diagonal stripes to mark a locked (reserved) area.</summary>
+        private static void DrawLockedArea(ImDrawListPtr dl, Vector2 a, Vector2 b)
+        {
+            dl.AddRectFilled(a, b, ImGui.GetColorU32(new Vector4(0.08f, 0.08f, 0.08f, 0.75f)));
+            dl.PushClipRect(a, b, true);
+            uint stripe = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.15f));
+            float h = b.Y - a.Y;
+            for (float x = a.X - h; x < b.X; x += 6f)
+            {
+                dl.AddLine(new Vector2(x, b.Y), new Vector2(x + h, a.Y), stripe, 1f);
+            }
+            dl.PopClipRect();
+        }
+
+        /// <summary>
+        ///     Threshold slider (1–99 % of the TOTAL pool). The part above <paramref name="maxT"/>
+        ///     (the reserved part of the pool) is drawn locked and the value can't be dragged into it.
+        /// </summary>
+        private static bool DrawThresholdSlider(string id, ref int value, int maxT, int total, float width)
+        {
+            int eff = Math.Min(value, maxT);
+            string fmt = total > 0 ? $"%d%% ({(int)Math.Round(eff / 100f * total)})" : "%d%%";
+            if (value > maxT) fmt = $"%d%% -> capped {maxT}%%";
+
+            ImGui.SetNextItemWidth(width);
+            bool changed = ImGui.SliderInt(id, ref value, 1, 99, fmt);
+            if (changed && value > maxT) value = maxT;
+
+            if (maxT < 99)
+            {
+                var min = ImGui.GetItemRectMin();
+                var max = ImGui.GetItemRectMax();
+                float x = min.X + (max.X - min.X) * (maxT - 0.5f) / 98f;
+                DrawLockedArea(ImGui.GetWindowDrawList(), new Vector2(x, min.Y), max);
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip(
+                    "Percent of the TOTAL pool (number in brackets = absolute value).\n" +
+                    (maxT < 99
+                        ? $"Striped part = reserved, locked: max usable is {maxT}%."
+                        : "Nothing reserved: full range usable."));
+            }
+
+            return changed;
         }
 
         // ── Per-vital section ──────────────────────────────────────────
@@ -689,6 +812,11 @@ namespace AutoPot
                 ImGui.TextColored(dotColor, label);
                 ImGui.SameLine();
                 ImGui.Text($"{v.Current} / {v.Total}");
+                if (v.ReservedTotal > 0)
+                {
+                    ImGui.SameLine();
+                    ImGui.TextDisabled($"({v.ReservedTotal} reserved)");
+                }
             }
             else
             {
@@ -704,14 +832,11 @@ namespace AutoPot
 
                 // ── Trigger row: threshold slider + flask dropdown ──
                 int total = vital is { } vt ? vt.Total : 0;
-                string trigFmt = total > 0
-                    ? $"%d%% ({(int)Math.Round(rule.TriggerPercent / 100f * total)})"
-                    : "%d%%";
+                int maxT = vital is { } vm && vm.Total > 0 ? MaxThreshold(vm) : 99;
 
                 ImGui.Text("Trigger");
                 ImGui.SameLine(90);
-                ImGui.SetNextItemWidth(360);
-                changed |= ImGui.SliderInt("##trig", ref rule.TriggerPercent, 1, 99, trigFmt);
+                changed |= DrawThresholdSlider("##trig", ref rule.TriggerPercent, maxT, total, 360);
 
                 ImGui.SameLine();
                 ImGui.SetNextItemWidth(120);
@@ -743,24 +868,19 @@ namespace AutoPot
                 if (rule.RepeatDelayMs < 50) rule.RepeatDelayMs = 50;
 
                 // ── Auto-disconnect row ──
-                string discFmt = total > 0
-                    ? $"%d%% ({(int)Math.Round(rule.AutoDisconnectPercent / 100f * total)})"
-                    : "%d%%";
-
                 ImGui.Spacing();
                 ImGui.Indent(16);
                 changed |= ImGui.Checkbox("Auto-disconnect", ref rule.AutoDisconnect);
                 ImGui.SameLine(220);
-                ImGui.SetNextItemWidth(300);
                 if (rule.AutoDisconnect)
                 {
-                    changed |= ImGui.SliderInt("##disc", ref rule.AutoDisconnectPercent, 1, 99, discFmt);
+                    changed |= DrawThresholdSlider("##disc", ref rule.AutoDisconnectPercent, maxT, total, 300);
                 }
                 else
                 {
                     // Show disabled slider
                     ImGui.BeginDisabled();
-                    ImGui.SliderInt("##disc", ref rule.AutoDisconnectPercent, 1, 99, discFmt);
+                    DrawThresholdSlider("##disc", ref rule.AutoDisconnectPercent, maxT, total, 300);
                     ImGui.EndDisabled();
                 }
 

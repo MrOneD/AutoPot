@@ -28,7 +28,10 @@ namespace AutoPot
         /// </summary>
         public int FlaskSlot = 0;
 
-        /// <summary>Trigger when the vital drops to or below this percentage.</summary>
+        /// <summary>
+        ///     Trigger when the vital drops to or below this percentage of the TOTAL (maximum) pool.
+        ///     The reserved part of the pool is locked: the effective value never goes above it.
+        /// </summary>
         public int TriggerPercent = 50;
 
         /// <summary>Minimum milliseconds between flask uses.</summary>
@@ -37,8 +40,15 @@ namespace AutoPot
         /// <summary>Whether to auto-disconnect (kill TCP) when the vital is critically low.</summary>
         public bool AutoDisconnect = false;
 
-        /// <summary>Auto-disconnect threshold percentage.</summary>
+        /// <summary>Auto-disconnect threshold, in percent of the TOTAL pool (reserved part locked).</summary>
         public int AutoDisconnectPercent = 10;
+
+        /// <summary>
+        ///     True once the thresholds above are in percent of the TOTAL pool (v1.3.0+).
+        ///     False = settings from v1.2.0 or older (percent of the unreserved pool): they are
+        ///     converted once, the first time this vital is read in-game.
+        /// </summary>
+        public bool TotalBased = false;
     }
 
     /// <summary>
